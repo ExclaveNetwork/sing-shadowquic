@@ -1,4 +1,4 @@
-// https://github.com/SagerNet/sing-quic/blob/3f28b3fc2f7d356c68befaffe02e3a8d0d2ef189/quic_error.go
+// https://github.com/SagerNet/sing-quic/blob/2c66a5f5ee959edda3bd0b664f7fa927a329ad3c/quic_error.go
 
 package shadowquic
 
@@ -11,17 +11,27 @@ import (
 )
 
 type quicError struct {
-	err error
+	err   error
+	isEOF bool
 }
 
 func wrapQUICError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if err == io.EOF {
-		return io.EOF
+	var streamErr *quic.StreamError
+	if errors.As(err, &streamErr) && !streamErr.Remote && streamErr.ErrorCode == 0 {
+		return &quicError{err: err, isEOF: true}
 	}
-	return &quicError{err: err}
+	var transportErr *quic.TransportError
+	if errors.As(err, &transportErr) && transportErr.ErrorCode == quic.NoError {
+		return &quicError{err: err}
+	}
+	var appErr *quic.ApplicationError
+	if errors.As(err, &appErr) && appErr.Remote && appErr.ErrorCode == 0 {
+		return &quicError{err: err}
+	}
+	return err
 }
 
 func (e *quicError) Error() string {
@@ -33,28 +43,11 @@ func (e *quicError) Unwrap() error {
 }
 
 func (e *quicError) Is(target error) bool {
-	if errors.Is(e.err, target) {
-		return true
-	}
 	switch target {
 	case net.ErrClosed:
-		var streamErr *quic.StreamError
-		if errors.As(e.err, &streamErr) {
-			return !streamErr.Remote && streamErr.ErrorCode == 0
-		}
-		var transportErr *quic.TransportError
-		if errors.As(e.err, &transportErr) {
-			return transportErr.ErrorCode == quic.NoError
-		}
-		var appErr *quic.ApplicationError
-		if errors.As(e.err, &appErr) {
-			return appErr.Remote && appErr.ErrorCode == 0
-		}
+		return true
 	case io.EOF:
-		var streamErr *quic.StreamError
-		if errors.As(e.err, &streamErr) {
-			return !streamErr.Remote && streamErr.ErrorCode == 0
-		}
+		return e.isEOF
 	}
 	return false
 }
