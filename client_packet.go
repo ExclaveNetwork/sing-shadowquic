@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"net"
 
-	quic "github.com/metacubex/jls-quic-go"
+	quic "github.com/exclavenetwork/sing-shadowquic/internal/quic-go"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/metadata"

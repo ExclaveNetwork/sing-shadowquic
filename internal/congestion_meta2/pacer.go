@@ -1,15 +1,15 @@
 package congestion
 
 import (
+	"math"
 	"time"
 
-	"github.com/metacubex/jls-quic-go/congestion"
-	"github.com/metacubex/jls-quic-go/monotime"
+	"github.com/exclavenetwork/sing-shadowquic/internal/quic-go/congestion"
+	"github.com/exclavenetwork/sing-shadowquic/internal/quic-go/monotime"
 )
 
 const (
-	maxBurstPackets               = 10
-	maxBurstPacingDelayMultiplier = 4
+	maxBurstPackets = 10
 )
 
 // Pacer implements a token bucket pacing algorithm.
@@ -20,10 +20,10 @@ type Pacer struct {
 	getBandwidth     func() congestion.ByteCount // in bytes/s
 }
 
-func NewPacer(getBandwidth func() congestion.ByteCount) *Pacer {
+func NewPacer(initialMaxDatagramSize congestion.ByteCount, getBandwidth func() congestion.ByteCount) *Pacer {
 	p := &Pacer{
-		budgetAtLastSent: maxBurstPackets * congestion.InitialPacketSize,
-		maxDatagramSize:  congestion.InitialPacketSize,
+		budgetAtLastSent: maxBurstPackets * initialMaxDatagramSize,
+		maxDatagramSize:  initialMaxDatagramSize,
 		getBandwidth:     getBandwidth,
 	}
 	return p
@@ -47,32 +47,27 @@ func (p *Pacer) Budget(now monotime.Time) congestion.ByteCount {
 	if budget < 0 { // protect against overflows
 		budget = congestion.ByteCount(1<<62 - 1)
 	}
-	return min(p.maxBurstSize(), budget)
+	return Min(p.maxBurstSize(), budget)
 }
 
 func (p *Pacer) maxBurstSize() congestion.ByteCount {
-	return max(
-		congestion.ByteCount((maxBurstPacingDelayMultiplier*congestion.MinPacingDelay).Nanoseconds())*p.getBandwidth()/1e9,
+	return Max(
+		congestion.ByteCount((congestion.MinPacingDelay+time.Millisecond).Nanoseconds())*p.getBandwidth()/1e9,
 		maxBurstPackets*p.maxDatagramSize,
 	)
 }
 
 // TimeUntilSend returns when the next packet should be sent.
-// It returns the zero value if a packet can be sent immediately.
+// It returns the zero value of time.Time if a packet can be sent immediately.
 func (p *Pacer) TimeUntilSend() monotime.Time {
 	if p.budgetAtLastSent >= p.maxDatagramSize {
-		return 0
+		return monotime.Time(0)
 	}
-	diff := 1e9 * uint64(p.maxDatagramSize-p.budgetAtLastSent)
-	bw := uint64(p.getBandwidth())
-	// We might need to round up this value.
-	// Otherwise, we might have a budget (slightly) smaller than the datagram size when the timer expires.
-	d := diff / bw
-	// this is effectively a math.Ceil, but using only integer math
-	if diff%bw > 0 {
-		d++
-	}
-	return p.lastSentTime.Add(max(congestion.MinPacingDelay, time.Duration(d)*time.Nanosecond))
+	return p.lastSentTime.Add(Max(
+		congestion.MinPacingDelay,
+		time.Duration(math.Ceil(float64(p.maxDatagramSize-p.budgetAtLastSent)*1e9/
+			float64(p.getBandwidth())))*time.Nanosecond,
+	))
 }
 
 func (p *Pacer) SetMaxDatagramSize(s congestion.ByteCount) {

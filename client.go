@@ -10,28 +10,29 @@ import (
 	"sync/atomic"
 	"time"
 
-	quic "github.com/metacubex/jls-quic-go"
-	tls "github.com/metacubex/jls-tls"
+	quic "github.com/exclavenetwork/sing-shadowquic/internal/quic-go"
+	"github.com/exclavenetwork/sing-shadowquic/internal/tls"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
-	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/network"
 )
 
 type ClientOptions struct {
-	Context           context.Context
-	Dialer            network.Dialer
-	ServerAddress     metadata.Socksaddr
-	Username          string
-	Password          string
-	ServerName        string
-	NextProtos        []string
-	CongestionControl string
-	UDPOverStream     bool
-	ZeroRTTHandshake  bool
-	SunnyQUIC         bool
+	Context             context.Context
+	Dialer              network.Dialer
+	ServerAddress       metadata.Socksaddr
+	Username            string
+	Password            string
+	ServerName          string
+	NextProtos          []string
+	CongestionControl   string
+	UDPOverStream       bool
+	ZeroRTTHandshake    bool
+	SunnyQUIC           bool
+	DisableDemote256ECC bool
+	FallbackFunc        FallbackFunc
 }
 
 type Client struct {
@@ -46,6 +47,7 @@ type Client struct {
 	sunnyQUIC         bool
 	sunnyQUICUsername string
 	sunnyQUICPassword string
+	fallbackFunc      FallbackFunc
 
 	connAccess sync.Mutex
 	conn       *clientQUICConnection
@@ -62,6 +64,7 @@ type ShadowQUICClientOptions struct {
 	CongestionControl string
 	UDPOverStream     bool
 	ZeroRTTHandshake  bool
+	FallbackFunc      FallbackFunc
 }
 
 type SunnyQUICClientOptions struct {
@@ -77,6 +80,8 @@ type SunnyQUICClientOptions struct {
 	ZeroRTTHandshake  bool
 }
 
+type FallbackFunc func(ctx context.Context, quicConn *quic.Conn, udpConn net.Conn)
+
 func NewClient(options ClientOptions) (*Client, error) {
 	congestionControl := options.CongestionControl
 	switch congestionControl {
@@ -90,17 +95,11 @@ func NewClient(options ClientOptions) (*Client, error) {
 		ServerName: options.ServerName,
 		NextProtos: options.NextProtos,
 	}
-	if options.ZeroRTTHandshake {
-		tlsConfig.ClientSessionCache = tls.NewLRUClientSessionCache(1)
-	}
 	if !options.SunnyQUIC {
-		tlsConfig.JLSConfig = &tls.JLSConfig{
-			Enable: true,
-			User: tls.JLSUser{
-				Username: options.Username,
-				Password: options.Password,
-			},
-		}
+		tlsConfig.JLSEnabled = true
+		tlsConfig.JLSUsername = options.Username
+		tlsConfig.JLSPassword = options.Password
+		tlsConfig.JLSDisableDemote256ECC = options.DisableDemote256ECC
 	}
 	quicConfig := &quic.Config{
 		DisablePathMTUDiscovery: !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin"),
@@ -120,6 +119,8 @@ func NewClient(options ClientOptions) (*Client, error) {
 		client.sunnyQUIC = true
 		client.sunnyQUICUsername = options.Username
 		client.sunnyQUICPassword = options.Password
+	} else {
+		client.fallbackFunc = options.FallbackFunc
 	}
 	return client, nil
 }
@@ -134,6 +135,7 @@ func NewShadowQUICClient(options ShadowQUICClientOptions) (*Client, error) {
 		congestionControl: options.CongestionControl,
 		udpOverStream:     options.UDPOverStream,
 		zeroRTTHandshake:  options.ZeroRTTHandshake,
+		fallbackFunc:      options.FallbackFunc,
 	}, nil
 }
 
@@ -238,15 +240,19 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 	}
 	var quicConn *quic.Conn
 	if c.zeroRTTHandshake {
-		quicConn, err = quic.DialEarly(ctx, bufio.NewUnbindPacketConn(udpConn), udpConn.RemoteAddr(), c.tlsConfig, c.quicConfig)
+		quicConn, err = quicDialEarly(ctx, udpConn, c.tlsConfig, c.quicConfig)
 	} else {
-		quicConn, err = quic.Dial(ctx, bufio.NewUnbindPacketConn(udpConn), udpConn.RemoteAddr(), c.tlsConfig, c.quicConfig)
+		quicConn, err = quicDial(ctx, udpConn, c.tlsConfig, c.quicConfig)
 	}
 	if err != nil {
 		udpConn.Close()
 		return nil, err
 	}
-	setCongestion(quicConn, c.congestionControl)
+	setCongestion(c.ctx, quicConn, c.congestionControl)
+	if !c.sunnyQUIC && !quicConn.ConnectionState().TLS.JLSAuthSuccess {
+		go c.fallback(quicConn, udpConn)
+		return nil, exceptions.New("authentication failure")
+	}
 	conn := &clientQUICConnection{
 		quicConn:   quicConn,
 		rawConn:    udpConn,
@@ -268,17 +274,6 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 		go conn.loopDatagrams(c.ctx)
 	}
 	return conn, nil
-}
-
-type keepSessionKey struct{}
-
-func ContextWithKeepSession(ctx context.Context) context.Context {
-	return context.WithValue(ctx, (*keepSessionKey)(nil), true)
-}
-
-func KeepSessionFromContext(ctx context.Context) bool {
-	keep, _ := ctx.Value((*keepSessionKey)(nil)).(bool)
-	return keep
 }
 
 func (c *Client) DialConn(ctx context.Context, destination metadata.Socksaddr) (net.Conn, error) {
@@ -523,4 +518,20 @@ func (c *Client) DialCustomCommandConn(ctx context.Context) (net.Conn, error) {
 	}
 	clientConn.headerWritten = true
 	return clientConn, nil
+}
+
+func (c *Client) fallback(quicConn *quic.Conn, udpConn net.Conn) {
+	if c.fallbackFunc != nil {
+		c.fallbackFunc(c.ctx, quicConn, udpConn)
+	} else {
+		stream, err := quicConn.AcceptUniStream(c.ctx)
+		if err != nil {
+			quicConn.CloseWithError(0, "")
+			udpConn.Close()
+			return
+		}
+		stream.CancelRead(0)
+		quicConn.CloseWithError(0, "")
+		udpConn.Close()
+	}
 }

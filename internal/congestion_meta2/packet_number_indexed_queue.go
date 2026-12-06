@@ -1,7 +1,7 @@
 package congestion
 
 import (
-	"github.com/metacubex/jls-quic-go/congestion"
+	"github.com/exclavenetwork/sing-shadowquic/internal/quic-go/congestion"
 )
 
 // packetNumberIndexedQueue is a queue of mostly continuous numbered entries
@@ -74,7 +74,7 @@ func (p *packetNumberIndexedQueue[T]) Emplace(packetNumber congestion.PacketNumb
 	// Handle potentially missing elements.
 	offset := int(packetNumber - p.FirstPacket())
 	if gap := offset - p.entries.Len(); gap > 0 {
-		for range gap {
+		for i := 0; i < gap; i++ {
 			p.entries.PushBack(entryWrapper[T]{})
 		}
 	}
@@ -150,7 +150,7 @@ func (p *packetNumberIndexedQueue[T]) EntrySlotsUsed() int {
 	return p.entries.Len()
 }
 
-// FirstPacket returns packet number of the first entry in the queue.
+// LastPacket returns packet number of the first entry in the queue.
 func (p *packetNumberIndexedQueue[T]) FirstPacket() (packetNumber congestion.PacketNumber) {
 	return p.firstPacket
 }

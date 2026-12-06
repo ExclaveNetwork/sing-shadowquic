@@ -4,8 +4,8 @@ import (
 	"math"
 	"time"
 
-	"github.com/metacubex/jls-quic-go/congestion"
-	"github.com/metacubex/jls-quic-go/monotime"
+	"github.com/exclavenetwork/sing-shadowquic/internal/quic-go/congestion"
+	"github.com/exclavenetwork/sing-shadowquic/internal/quic-go/monotime"
 )
 
 // This cubic implementation is based on the one found in Chromiums's QUIC
@@ -37,6 +37,8 @@ const betaLastMax float32 = 0.85
 
 // Cubic implements the cubic algorithm from TCP
 type Cubic struct {
+	clock Clock
+
 	// Number of connections to simulate.
 	numConnections int
 
@@ -65,8 +67,9 @@ type Cubic struct {
 }
 
 // NewCubic returns a new Cubic instance
-func NewCubic() *Cubic {
+func NewCubic(clock Clock) *Cubic {
 	c := &Cubic{
+		clock:          clock,
 		numConnections: defaultNumConnections,
 	}
 	c.Reset()
@@ -184,7 +187,7 @@ func (c *Cubic) CongestionWindowAfterAck(
 		targetCongestionWindow = c.originPointCongestionWindow - deltaCongestionWindow
 	}
 	// Limit the CWND increase to half the acked bytes.
-	targetCongestionWindow = min(targetCongestionWindow, currentCongestionWindow+c.ackedBytesCount/2)
+	targetCongestionWindow = Min(targetCongestionWindow, currentCongestionWindow+c.ackedBytesCount/2)
 
 	// Increase the window by approximately Alpha * 1 MSS of bytes every
 	// time we ack an estimated tcp window of bytes.  For small

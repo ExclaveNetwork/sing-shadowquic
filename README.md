@@ -1,4 +1,4 @@
-ShadowQUIC client in sing flavor based on https://github.com/metacubex/jls-quic-go and https://github.com/metacubex/jls-tls.
+ShadowQUIC client in sing flavor.
 
 ## License
 ```
@@ -25,3 +25,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 - https://github.com/SagerNet/sing-quic
 
 - https://github.com/spongebob888/shadowquic
+
+- https://github.com/MetaCubeX/jls-tls
+
+- https://github.com/SagerNet/quic-go

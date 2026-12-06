@@ -7,8 +7,9 @@ import (
 	"math/rand"
 	"time"
 
-	"github.com/metacubex/jls-quic-go/congestion"
-	"github.com/metacubex/jls-quic-go/monotime"
+	"github.com/exclavenetwork/sing-shadowquic/internal/quic-go/congestion"
+	"github.com/exclavenetwork/sing-shadowquic/internal/quic-go/monotime"
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
 // BbrSender implements BBR congestion control algorithm.  BBR aims to estimate
@@ -24,7 +25,7 @@ const (
 	minBps = 65536 // 64 KB/s
 
 	invalidPacketNumber            = -1
-	InitialCongestionWindowPackets = 32
+	initialCongestionWindowPackets = 32
 	minCongestionWindowPackets     = 4
 
 	// Constants based on TCP defaults.
@@ -89,6 +90,83 @@ const (
 	bbrRecoveryStateGrowth
 )
 
+type Profile struct {
+	name                                string
+	highGain                            float64
+	highCwndGain                        float64
+	congestionWindowGainConstant        float64
+	numStartupRtts                      int64
+	drainToTarget                       bool
+	detectOvershooting                  bool
+	bytesLostMultiplier                 uint8
+	enableAckAggregationStartup         bool
+	expireAckAggregationStartup         bool
+	enableOverestimateAvoidance         bool
+	reduceExtraAckedOnBandwidthIncrease bool
+	valid                               bool
+}
+
+var (
+	ProfileConservative = Profile{
+		name:                                "conservative",
+		highGain:                            2.25,
+		highCwndGain:                        1.75,
+		congestionWindowGainConstant:        1.75,
+		numStartupRtts:                      2,
+		drainToTarget:                       true,
+		detectOvershooting:                  true,
+		bytesLostMultiplier:                 1,
+		enableOverestimateAvoidance:         true,
+		reduceExtraAckedOnBandwidthIncrease: true,
+		valid:                               true,
+	}
+	ProfileStandard = Profile{
+		name:                         "standard",
+		highGain:                     defaultHighGain,
+		highCwndGain:                 derivedHighCWNDGain,
+		congestionWindowGainConstant: 2.0,
+		numStartupRtts:               roundTripsWithoutGrowthBeforeExitingStartup,
+		bytesLostMultiplier:          2,
+		valid:                        true,
+	}
+	ProfileAggressive = Profile{
+		name:                         "aggressive",
+		highGain:                     3.0,
+		highCwndGain:                 2.25,
+		congestionWindowGainConstant: 2.5,
+		numStartupRtts:               4,
+		bytesLostMultiplier:          2,
+		enableAckAggregationStartup:  true,
+		expireAckAggregationStartup:  true,
+		valid:                        true,
+	}
+)
+
+func (p Profile) Name() string {
+	return p.name
+}
+
+func (p Profile) String() string {
+	return p.name
+}
+
+func (p Profile) isValid() bool {
+	return p.valid
+}
+
+func ParseProfile(profile string) (Profile, error) {
+	switch profile {
+	case ProfileStandard.name:
+		return ProfileStandard, nil
+	case ProfileConservative.name:
+		return ProfileConservative, nil
+	case ProfileAggressive.name:
+		return ProfileAggressive, nil
+	default:
+		return Profile{}, E.New("unsupported BBR profile: ", profile)
+	}
+}
+
 type bbrSender struct {
 	rttStats congestion.RTTStatsProvider
 	pacer    *Pacer
@@ -135,6 +213,9 @@ type bbrSender struct {
 
 	// The smallest value the |congestion_window_| can achieve.
 	minCongestionWindow congestion.ByteCount
+
+	// The BBR profile used by the sender.
+	profile Profile
 
 	// The pacing gain applied during the STARTUP phase.
 	highGain float64
@@ -237,14 +318,15 @@ type bbrSender struct {
 
 var _ congestion.CongestionControlEx = &bbrSender{}
 
-func NewBbrSender(
+func NewBbrSenderWithProfile(
 	initialMaxDatagramSize congestion.ByteCount,
-	initialCongestionWindowPackets congestion.ByteCount,
+	profile Profile,
 ) *bbrSender {
 	return newBbrSender(
 		initialMaxDatagramSize,
 		initialCongestionWindowPackets*initialMaxDatagramSize,
 		congestion.MaxCongestionWindowPackets*initialMaxDatagramSize,
+		profile,
 	)
 }
 
@@ -252,6 +334,7 @@ func newBbrSender(
 	initialMaxDatagramSize,
 	initialCongestionWindow,
 	initialMaxCongestionWindow congestion.ByteCount,
+	profile Profile,
 ) *bbrSender {
 	b := &bbrSender{
 		mode:                         bbrModeStartup,
@@ -278,10 +361,10 @@ func newBbrSender(
 		maxCongestionWindowWithNetworkParametersAdjusted: initialMaxCongestionWindow,
 		maxDatagramSize: initialMaxDatagramSize,
 	}
-	b.pacer = NewPacer(b.bandwidthForPacer)
+	b.pacer = NewPacer(initialMaxDatagramSize, b.bandwidthForPacer)
+	b.applyProfile(profile)
 
-	b.enterStartupMode()
-	b.setHighCwndGain(derivedHighCWNDGain)
+	b.enterStartupMode(monotime.Now())
 
 	return b
 }
@@ -309,6 +392,27 @@ func (b *bbrSender) rescalePacketSizedWindows(maxDatagramSize congestion.ByteCou
 		oldMaxDatagramSize,
 		maxDatagramSize,
 	)
+}
+
+func (b *bbrSender) applyProfile(profile Profile) {
+	if !profile.isValid() {
+		panic(fmt.Sprintf("congestion BUG: invalid BBR profile %q", profile.Name()))
+	}
+	b.profile = profile
+	b.highGain = profile.highGain
+	b.highCwndGain = profile.highCwndGain
+	b.drainGain = 1.0 / profile.highGain
+	b.congestionWindowGainConstant = profile.congestionWindowGainConstant
+	b.numStartupRtts = profile.numStartupRtts
+	b.drainToTarget = profile.drainToTarget
+	b.detectOvershooting = profile.detectOvershooting
+	b.bytesLostMultiplierWhileDetectingOvershooting = profile.bytesLostMultiplier
+	b.enableAckAggregationDuringStartup = profile.enableAckAggregationStartup
+	b.expireAckAggregationInStartup = profile.expireAckAggregationStartup
+	if profile.enableOverestimateAvoidance {
+		b.sampler.EnableOverestimateAvoidance()
+	}
+	b.sampler.SetReduceExtraAckedOnBandwidthIncrease(profile.reduceExtraAckedOnBandwidthIncrease)
 }
 
 func (b *bbrSender) SetRTTStatsProvider(provider congestion.RTTStatsProvider) {
@@ -340,7 +444,7 @@ func (b *bbrSender) OnPacketSent(
 	b.lastSentPacket = packetNumber
 	b.bytesInFlight = bytesInFlight
 
-	if bytesInFlight == 0 {
+	if bytesInFlight == 0 && b.sampler.IsAppLimited() {
 		b.exitingQuiescence = true
 	}
 
@@ -386,9 +490,9 @@ func (b *bbrSender) SetMaxDatagramSize(s congestion.ByteCount) {
 	case oldInitialCongestionWindow:
 		b.congestionWindow = b.initialCongestionWindow
 	default:
-		b.congestionWindow = min(b.maxCongestionWindow, max(b.congestionWindow, b.minCongestionWindow))
+		b.congestionWindow = Min(b.maxCongestionWindow, Max(b.congestionWindow, b.minCongestionWindow))
 	}
-	b.recoveryWindow = min(b.maxCongestionWindow, max(b.recoveryWindow, b.minCongestionWindow))
+	b.recoveryWindow = Min(b.maxCongestionWindow, Max(b.recoveryWindow, b.minCongestionWindow))
 	b.pacer.SetMaxDatagramSize(s)
 }
 
@@ -409,7 +513,7 @@ func (b *bbrSender) GetCongestionWindow() congestion.ByteCount {
 	}
 
 	if b.InRecovery() {
-		return min(b.congestionWindow, b.recoveryWindow)
+		return Min(b.congestionWindow, b.recoveryWindow)
 	}
 
 	return b.congestionWindow
@@ -430,8 +534,6 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	// empty. If acked_packets is empty, it's the send state of the largest
 	// packet in lost_packets.
 	var lastPacketSendState sendTimeState
-
-	b.maybeApplimited(priorInFlight)
 
 	// Update bytesInFlight
 	b.bytesInFlight = priorInFlight
@@ -501,20 +603,6 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
 	b.calculateCongestionWindow(bytesAcked, excessAcked)
 	b.calculateRecoveryWindow(bytesAcked, bytesLost)
 
-	// Cleanup internal state.
-	// This is where we clean up obsolete (acked or lost) packets from the bandwidth sampler.
-	// The "least unacked" should actually be FirstOutstanding, but since we are not passing
-	// that through OnCongestionEventEx, we will only do an estimate using acked/lost packets
-	// for now. Because of fast retransmission, they should differ by no more than 2 packets.
-	// (this is controlled by packetThreshold in quic-go's sentPacketHandler)
-	var leastUnacked congestion.PacketNumber
-	if len(ackedPackets) != 0 {
-		leastUnacked = ackedPackets[len(ackedPackets)-1].PacketNumber - 2
-	} else {
-		leastUnacked = lostPackets[len(lostPackets)-1].PacketNumber + 1
-	}
-	b.sampler.RemoveObsoletePackets(leastUnacked)
-
 	if isRoundStart {
 		b.numLossEventsInRound = 0
 		b.bytesLostInRound = 0
@@ -581,7 +669,7 @@ func (b *bbrSender) getTargetCongestionWindow(gain float64) congestion.ByteCount
 		congestionWindow = congestion.ByteCount(gain * float64(b.initialCongestionWindow))
 	}
 
-	return max(congestionWindow, b.minCongestionWindow)
+	return Max(congestionWindow, b.minCongestionWindow)
 }
 
 // The target congestion window during PROBE_RTT.
@@ -601,7 +689,7 @@ func (b *bbrSender) maybeUpdateMinRtt(now monotime.Time, sampleMinRtt time.Durat
 }
 
 // Enters the STARTUP mode.
-func (b *bbrSender) enterStartupMode() {
+func (b *bbrSender) enterStartupMode(now monotime.Time) {
 	b.mode = bbrModeStartup
 	// b.maybeTraceStateChange(logging.CongestionStateStartup)
 	b.pacingGain = b.highGain
@@ -697,12 +785,6 @@ func (b *bbrSender) checkIfFullBandwidthReached(lastPacketSendState *sendTimeSta
 	}
 }
 
-func (b *bbrSender) maybeApplimited(bytesInFlight congestion.ByteCount) {
-	if bytesInFlight < b.getTargetCongestionWindow(1) {
-		b.sampler.OnAppLimited()
-	}
-}
-
 // Transitions from STARTUP to DRAIN and from DRAIN to PROBE_BW if
 // appropriate.
 func (b *bbrSender) maybeExitStartupOrDrain(now monotime.Time) {
@@ -725,7 +807,7 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
 		b.pacingGain = 1.0
 		// Do not decide on the time to exit PROBE_RTT until the |bytes_in_flight|
 		// is at the target small value.
-		b.exitProbeRttAt = 0
+		b.exitProbeRttAt = monotime.Time(0)
 	}
 
 	if b.mode == bbrModeProbeRtt {
@@ -748,7 +830,7 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
 			if now.Sub(b.exitProbeRttAt) >= 0 && b.probeRttRoundPassed {
 				b.minRttTimestamp = now
 				if !b.isAtFullBandwidth {
-					b.enterStartupMode()
+					b.enterStartupMode(now)
 				} else {
 					b.enterProbeBandwidthMode(now)
 				}
@@ -825,7 +907,7 @@ func (b *bbrSender) calculatePacingRate(bytesLost congestion.ByteCount) {
 				// We are fairly sure overshoot happens if 1) there is at least one
 				// non app-limited bw sample or 2) half of IW gets lost. Slow pacing
 				// rate.
-				b.pacingRate = max(targetRate, BandwidthFromDelta(b.cwndToCalculateMinPacingRate, b.rttStats.MinRTT()))
+				b.pacingRate = Max(targetRate, BandwidthFromDelta(b.cwndToCalculateMinPacingRate, b.getMinRtt()))
 				b.bytesLostWhileDetectingOvershooting = 0
 				b.detectOvershooting = false
 			}
@@ -833,7 +915,7 @@ func (b *bbrSender) calculatePacingRate(bytesLost congestion.ByteCount) {
 	}
 
 	// Do not decrease the pacing rate during startup.
-	b.pacingRate = max(b.pacingRate, targetRate)
+	b.pacingRate = Max(b.pacingRate, targetRate)
 }
 
 // Determines the appropriate congestion window for the connection.
@@ -856,7 +938,7 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
 	// the CWND towards |target_window| by only increasing it |bytes_acked| at a
 	// time.
 	if b.isAtFullBandwidth {
-		b.congestionWindow = min(targetWindow, b.congestionWindow+bytesAcked)
+		b.congestionWindow = Min(targetWindow, b.congestionWindow+bytesAcked)
 	} else if b.congestionWindow < targetWindow ||
 		b.sampler.TotalBytesAcked() < b.initialCongestionWindow {
 		// If the connection is not yet out of startup phase, do not decrease the
@@ -865,8 +947,8 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
 	}
 
 	// Enforce the limits on the congestion window.
-	b.congestionWindow = max(b.congestionWindow, b.minCongestionWindow)
-	b.congestionWindow = min(b.congestionWindow, b.maxCongestionWindow)
+	b.congestionWindow = Max(b.congestionWindow, b.minCongestionWindow)
+	b.congestionWindow = Min(b.congestionWindow, b.maxCongestionWindow)
 }
 
 // Determines the appropriate window that constrains the in-flight during recovery.
@@ -878,7 +960,7 @@ func (b *bbrSender) calculateRecoveryWindow(bytesAcked, bytesLost congestion.Byt
 	// Set up the initial recovery window.
 	if b.recoveryWindow == 0 {
 		b.recoveryWindow = b.bytesInFlight + bytesAcked
-		b.recoveryWindow = max(b.minCongestionWindow, b.recoveryWindow)
+		b.recoveryWindow = Max(b.minCongestionWindow, b.recoveryWindow)
 		return
 	}
 
@@ -897,8 +979,8 @@ func (b *bbrSender) calculateRecoveryWindow(bytesAcked, bytesLost congestion.Byt
 	}
 
 	// Always allow sending at least |bytes_acked| in response.
-	b.recoveryWindow = max(b.recoveryWindow, b.bytesInFlight+bytesAcked)
-	b.recoveryWindow = max(b.minCongestionWindow, b.recoveryWindow)
+	b.recoveryWindow = Max(b.recoveryWindow, b.bytesInFlight+bytesAcked)
+	b.recoveryWindow = Max(b.minCongestionWindow, b.recoveryWindow)
 }
 
 // Return whether we should exit STARTUP due to excessive loss.
@@ -920,6 +1002,10 @@ func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeStat
 
 func bdpFromRttAndBandwidth(rtt time.Duration, bandwidth Bandwidth) congestion.ByteCount {
 	return congestion.ByteCount(rtt) * congestion.ByteCount(bandwidth) / congestion.ByteCount(BytesPerSecond) / congestion.ByteCount(time.Second)
+}
+
+func (b *bbrSender) OnPacketNeutered(packetNumber congestion.PacketNumber) {
+	b.sampler.OnPacketNeutered(packetNumber)
 }
 
 // OnPacketsLost is called to notify the congestion controller about the lowest unacked packet number.

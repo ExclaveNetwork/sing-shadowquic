@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	quic "github.com/metacubex/jls-quic-go"
+	quic "github.com/exclavenetwork/sing-shadowquic/internal/quic-go"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"

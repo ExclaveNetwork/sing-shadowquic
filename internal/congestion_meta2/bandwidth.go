@@ -4,7 +4,7 @@ import (
 	"math"
 	"time"
 
-	"github.com/metacubex/jls-quic-go/congestion"
+	"github.com/exclavenetwork/sing-shadowquic/internal/quic-go/congestion"
 )
 
 const (

@@ -3,9 +3,9 @@ package congestion
 import (
 	"fmt"
 
-	"github.com/metacubex/jls-quic-go/congestion"
-	"github.com/metacubex/jls-quic-go/monotime"
-	"github.com/metacubex/jls-quic-go/qlog"
+	"github.com/exclavenetwork/sing-shadowquic/internal/quic-go/congestion"
+	"github.com/exclavenetwork/sing-shadowquic/internal/quic-go/monotime"
+	"github.com/exclavenetwork/sing-shadowquic/internal/quic-go/qlog"
 )
 
 const (
@@ -26,6 +26,7 @@ type cubicSender struct {
 	rttStats        congestion.RTTStatsProvider
 	cubic           *Cubic
 	pacer           *pacer
+	clock           Clock
 
 	reno bool
 
@@ -63,10 +64,12 @@ var _ congestion.CongestionControl = &cubicSender{}
 
 // NewCubicSender makes a new cubic sender
 func NewCubicSender(
+	clock Clock,
 	initialMaxDatagramSize congestion.ByteCount,
 	reno bool,
 ) *cubicSender {
 	return newCubicSender(
+		clock,
 		reno,
 		initialMaxDatagramSize,
 		initialCongestionWindow*initialMaxDatagramSize,
@@ -75,6 +78,7 @@ func NewCubicSender(
 }
 
 func newCubicSender(
+	clock Clock,
 	reno bool,
 	initialMaxDatagramSize,
 	initialCongestionWindow,
@@ -88,11 +92,12 @@ func newCubicSender(
 		initialMaxCongestionWindow: initialMaxCongestionWindow,
 		congestionWindow:           initialCongestionWindow,
 		slowStartThreshold:         MaxByteCount,
-		cubic:                      NewCubic(),
+		cubic:                      NewCubic(clock),
+		clock:                      clock,
 		reno:                       reno,
 		maxDatagramSize:            initialMaxDatagramSize,
 	}
-	c.pacer = newPacer(c.BandwidthEstimate)
+	c.pacer = newPacer(initialMaxDatagramSize, c.BandwidthEstimate)
 	return c
 }
 
@@ -162,7 +167,7 @@ func (c *cubicSender) OnPacketAcked(
 	priorInFlight congestion.ByteCount,
 	eventTime monotime.Time,
 ) {
-	c.largestAckedPacketNumber = max(ackedPacketNumber, c.largestAckedPacketNumber)
+	c.largestAckedPacketNumber = Max(ackedPacketNumber, c.largestAckedPacketNumber)
 	if c.InRecovery() {
 		return
 	}
@@ -226,7 +231,7 @@ func (c *cubicSender) maybeIncreaseCwnd(
 			c.numAckedPackets = 0
 		}
 	} else {
-		c.congestionWindow = min(c.maxCongestionWindow(), c.cubic.CongestionWindowAfterAck(ackedBytes, c.congestionWindow, c.rttStats.MinRTT(), eventTime))
+		c.congestionWindow = Min(c.maxCongestionWindow(), c.cubic.CongestionWindowAfterAck(ackedBytes, c.congestionWindow, c.rttStats.MinRTT(), eventTime))
 	}
 }
 
