@@ -19,6 +19,9 @@ func wrapQUICError(err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, quic.ErrStreamClosed) {
+		return &quicError{err: err}
+	}
 	var streamErr *quic.StreamError
 	if errors.As(err, &streamErr) && streamErr.ErrorCode == 0 {
 		return &quicError{err: err, isEOF: !streamErr.Remote}
