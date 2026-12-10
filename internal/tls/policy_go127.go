@@ -10,6 +10,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/fips140"
 	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/x509"
@@ -50,6 +51,11 @@ func policySetting(name, defaultValue string) string {
 	case "all", "no256ecc":
 		return v
 	case "pq":
+		// ML-DSA is not available in FIPS 140-3 module v1.0.0, so nothing
+		// could satisfy tlsauth=pq.
+		if name == "tlsauth" && fips140.Version() == "v1.0.0" {
+			panic("crypto/tls: GODEBUG setting tlsauth=pq requires ML-DSA, which is not available in FIPS 140-3 module v1.0.0")
+		}
 		return v
 	default:
 		panic("crypto/tls: unknown GODEBUG setting " + name + "=" + v)

@@ -2,6 +2,7 @@ package handshake
 
 import (
 	"crypto"
+	"crypto/fips140"
 	"crypto/hkdf"
 	"fmt"
 
@@ -26,23 +27,31 @@ var initialSuite = getCipherSuite(tls.TLS_AES_128_GCM_SHA256)
 
 // NewInitialAEAD creates a new AEAD for Initial encryption / decryption.
 func NewInitialAEAD(connID protocol.ConnectionID, pers protocol.Perspective, v protocol.Version) (LongHeaderSealer, LongHeaderOpener) {
-	clientSecret, serverSecret := computeSecrets(connID, v)
-	var mySecret, otherSecret []byte
-	if pers == protocol.PerspectiveClient {
-		mySecret = clientSecret
-		otherSecret = serverSecret
-	} else {
-		mySecret = serverSecret
-		otherSecret = clientSecret
-	}
-	myKey, myIV := computeInitialKeyAndIV(mySecret, v)
-	otherKey, otherIV := computeInitialKeyAndIV(otherSecret, v)
+	var sealer LongHeaderSealer
+	var opener LongHeaderOpener
+	// The keys for the Initial AEAD are derived from the connection ID and constants defined in RFC 9001, Section 5.2.
+	// By design, the Initial encryption level provides no confidentiality against any attacker who has read the RFC.
+	// Its sole purpose is integrity protection. The Initial encryption level is therefore out of scope for FIPS 140.
+	// See also this thread on the IETF QUIC mailing list: https://mailarchive.ietf.org/arch/msg/quic/k2kl2W_n5WDEZBbt3O31Ef2XBbM.
+	fips140.WithoutEnforcement(func() {
+		clientSecret, serverSecret := computeSecrets(connID, v)
+		var mySecret, otherSecret []byte
+		if pers == protocol.PerspectiveClient {
+			mySecret = clientSecret
+			otherSecret = serverSecret
+		} else {
+			mySecret = serverSecret
+			otherSecret = clientSecret
+		}
+		myKey, myIV := computeInitialKeyAndIV(mySecret, v)
+		otherKey, otherIV := computeInitialKeyAndIV(otherSecret, v)
 
-	encrypter := initialSuite.AEAD(myKey, myIV)
-	decrypter := initialSuite.AEAD(otherKey, otherIV)
+		encrypter := initialSuite.AEAD(myKey, myIV)
+		decrypter := initialSuite.AEAD(otherKey, otherIV)
 
-	sealer := newLongHeaderSealer(encrypter, newHeaderProtector(initialSuite, mySecret, true, v))
-	opener := newLongHeaderOpener(decrypter, newHeaderProtector(initialSuite, otherSecret, true, v))
+		sealer = newLongHeaderSealer(encrypter, newHeaderProtector(initialSuite, mySecret, true, v))
+		opener = newLongHeaderOpener(decrypter, newHeaderProtector(initialSuite, otherSecret, true, v))
+	})
 	return sealer, opener
 }
 

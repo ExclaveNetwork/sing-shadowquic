@@ -140,7 +140,9 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, map[CurveID]*keySharePrivateK
 			hello.cipherSuites = nil
 		}
 
-		if hasAESGCMHardwareSupport {
+		if fips140Restrictions(config.noFIPS140Restrictions) {
+			hello.cipherSuites = append(hello.cipherSuites, allowedCipherSuitesTLS13FIPS...)
+		} else if hasAESGCMHardwareSupport {
 			hello.cipherSuites = append(hello.cipherSuites, defaultCipherSuitesTLS13...)
 		} else {
 			hello.cipherSuites = append(hello.cipherSuites, defaultCipherSuitesTLS13NoAES...)
@@ -506,6 +508,13 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 			return nil, nil, nil, nil
 		}
 
+		// FIPS 140-3 requires the use of Extended Master Secret.
+		if !session.extMasterSecret && fips140Restrictions(c.config.noFIPS140Restrictions) {
+			if godebug.Value("fips140ems") != "0" {
+				return nil, nil, nil, nil
+			}
+		}
+
 		hello.sessionTicket = session.ticket
 		return
 	}
@@ -836,6 +845,12 @@ func (hs *clientHandshakeState) doFullHandshake() error {
 		hs.masterSecret = extMasterFromPreMasterSecret(c.vers, hs.suite, preMasterSecret,
 			hs.finishedHash.Sum())
 	} else {
+		if fips140Restrictions(c.config.noFIPS140Restrictions) {
+			if godebug.Value("fips140ems") != "0" {
+				c.sendAlert(alertHandshakeFailure)
+				return errors.New("tls: FIPS 140-3 requires the use of Extended Master Secret")
+			}
+		}
 		hs.masterSecret = masterFromPreMasterSecret(c.vers, hs.suite, preMasterSecret,
 			hs.hello.random, hs.serverHello.random)
 	}
@@ -854,8 +869,7 @@ func (hs *clientHandshakeState) doFullHandshake() error {
 		}
 
 		if c.vers >= VersionTLS12 {
-			signatureAlgorithm, err := selectSignatureScheme(c.vers, chainToSend, certReq.supportedSignatureAlgorithms,
-				fips140Restrictions(c.config.noFIPS140Restrictions))
+			signatureAlgorithm, err := selectSignatureScheme(c.vers, chainToSend, certReq.supportedSignatureAlgorithms, fips140Restrictions(c.config.noFIPS140Restrictions))
 			if err != nil {
 				c.sendAlert(alertHandshakeFailure)
 				return err
@@ -1229,6 +1243,13 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
 			return &CertificateVerificationError{UnverifiedCertificates: certs, Err: err}
 		}
 	}
+
+	if fips140Restrictions(c.config.noFIPS140Restrictions) && !isCertificateAllowedFIPS(certs[0]) {
+		c.sendAlert(alertBadCertificate)
+		err := errors.New("server's certificate is not allowed in FIPS 140-3 mode")
+		return &CertificateVerificationError{UnverifiedCertificates: certs, Err: err}
+	}
+
 	if !authPolicyAllowsPublicKey(certs[0].PublicKey) {
 		c.sendAlert(alertBadCertificate)
 		err := &policyError{setting: "tlsauth", value: authPolicy(), msg: "server's certificate"}

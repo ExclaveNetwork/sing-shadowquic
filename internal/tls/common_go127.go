@@ -14,6 +14,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/fips140"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
@@ -1201,6 +1202,11 @@ func (c *Config) cipherSuites(aesGCMPreferred bool) []uint16 {
 			return !slices.Contains(c.CipherSuites, id)
 		})
 	}
+	if fips140.Enabled() {
+		cipherSuites = slices.DeleteFunc(cipherSuites, func(id uint16) bool {
+			return !slices.Contains(allowedCipherSuitesFIPS, id)
+		})
+	}
 	return cipherSuites
 }
 
@@ -1227,6 +1233,9 @@ const roleServer = false
 func (c *Config) supportedVersions(isClient, isQUIC bool) []uint16 {
 	versions := make([]uint16, 0, len(supportedVersions))
 	for _, v := range supportedVersions {
+		if fips140.Enabled() && !slices.Contains(allowedSupportedVersionsFIPS, v) {
+			continue
+		}
 		if (kexPolicy() == "pq" || authPolicy() == "pq") && v < VersionTLS13 {
 			// Post-quantum algorithms are only available in TLS 1.3.
 			continue
@@ -1283,6 +1292,9 @@ func (c *Config) curveEnabled(version uint16, x CurveID) bool {
 		if !defaultCurveEnabled(x) {
 			return false
 		}
+	}
+	if fips140.Enabled() && !slices.Contains(allowedCurvePreferencesFIPS, x) {
+		return false
 	}
 	if version < VersionTLS13 && isTLS13OnlyKeyExchange(x) {
 		return false
@@ -1737,6 +1749,9 @@ func shouldDisableMLDSASignatureAlgorithmCert() bool {
 }
 
 func isDisabledSignatureAlgorithm(version uint16, s SignatureScheme, isCert bool) bool {
+	if fips140.Enabled() && !slices.Contains(allowedSignatureAlgorithmsFIPS, s) {
+		return true
+	}
 	if !authPolicyAllowsSignatureAlgorithm(version, s) {
 		return true
 	}
@@ -1746,6 +1761,10 @@ func isDisabledSignatureAlgorithm(version uint16, s SignatureScheme, isCert bool
 		// Omit ML-DSA from signature_algorithms_cert in Go 1.27 to work
 		// around non-compliant middleboxes. See https://go.dev/issue/82536.
 		if isCert && shouldDisableMLDSASignatureAlgorithmCert() {
+			return true
+		}
+		// ML-DSA is not available in FIPS 140-3 module v1.0.0.
+		if fips140.Version() == "v1.0.0" {
 			return true
 		}
 		// ML-DSA codepoints are only defined for TLS 1.3.
@@ -1835,7 +1854,36 @@ func allowedChains(chains [][]*x509.Certificate) ([][]*x509.Certificate, error) 
 // Otherwise, the returned chains are filtered to only those allowed by FIPS 140-3.
 // If this results in no chains it returns an error.
 func fipsAllowedChains(chains [][]*x509.Certificate) ([][]*x509.Certificate, error) {
-	return chains, nil
+	if !fips140.Enabled() {
+		return chains, nil
+	}
+
+	permittedChains := make([][]*x509.Certificate, 0, len(chains))
+	for _, chain := range chains {
+		if fipsAllowChain(chain) {
+			permittedChains = append(permittedChains, chain)
+		}
+	}
+
+	if len(permittedChains) == 0 {
+		return nil, errors.New("tls: no FIPS compatible certificate chains found")
+	}
+
+	return permittedChains, nil
+}
+
+func fipsAllowChain(chain []*x509.Certificate) bool {
+	if len(chain) == 0 {
+		return false
+	}
+
+	for _, cert := range chain {
+		if !isCertificateAllowedFIPS(cert) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // anyValidVerifiedChain reports if at least one of the chains in verifiedChains

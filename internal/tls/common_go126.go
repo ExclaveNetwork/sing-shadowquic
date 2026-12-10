@@ -14,6 +14,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/fips140"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha512"
@@ -1190,6 +1191,11 @@ func (c *Config) cipherSuites(aesGCMPreferred bool) []uint16 {
 			return !slices.Contains(c.CipherSuites, id)
 		})
 	}
+	if fips140.Enabled() {
+		cipherSuites = slices.DeleteFunc(cipherSuites, func(id uint16) bool {
+			return !slices.Contains(allowedCipherSuitesFIPS, id)
+		})
+	}
 	return cipherSuites
 }
 
@@ -1216,6 +1222,9 @@ const roleServer = false
 func (c *Config) supportedVersions(isClient bool) []uint16 {
 	versions := make([]uint16, 0, len(supportedVersions))
 	for _, v := range supportedVersions {
+		if fips140.Enabled() && !slices.Contains(allowedSupportedVersionsFIPS, v) {
+			continue
+		}
 		if kexPolicy() == "pq" && v < VersionTLS13 {
 			// Post-quantum algorithms are only available in TLS 1.3.
 			continue
@@ -1256,6 +1265,11 @@ func (c *Config) curvePreferences(version uint16) []CurveID {
 // configuredCurves returns the configured curves without applying tlskex.
 func (c *Config) configuredCurves(version uint16) []CurveID {
 	curvePreferences := defaultCurvePreferences(c.JLSDisableDemote256ECC)
+	if fips140.Enabled() {
+		curvePreferences = slices.DeleteFunc(curvePreferences, func(x CurveID) bool {
+			return !slices.Contains(allowedCurvePreferencesFIPS, x)
+		})
+	}
 	if c != nil && len(c.CurvePreferences) != 0 {
 		curvePreferences = slices.DeleteFunc(curvePreferences, func(x CurveID) bool {
 			return !slices.Contains(c.CurvePreferences, x)
@@ -1692,6 +1706,9 @@ func supportedSignatureAlgorithms(minVers uint16) []SignatureScheme {
 }
 
 func isDisabledSignatureAlgorithm(version uint16, s SignatureScheme, isCert bool) bool {
+	if fips140.Enabled() && !slices.Contains(allowedSignatureAlgorithmsFIPS, s) {
+		return true
+	}
 	if !authPolicyAllowsSignatureAlgorithm(version, s) {
 		return true
 	}
@@ -1769,7 +1786,36 @@ func allowedChains(chains [][]*x509.Certificate) ([][]*x509.Certificate, error) 
 // Otherwise, the returned chains are filtered to only those allowed by FIPS 140-3.
 // If this results in no chains it returns an error.
 func fipsAllowedChains(chains [][]*x509.Certificate) ([][]*x509.Certificate, error) {
-	return chains, nil
+	if !fips140.Enabled() {
+		return chains, nil
+	}
+
+	permittedChains := make([][]*x509.Certificate, 0, len(chains))
+	for _, chain := range chains {
+		if fipsAllowChain(chain) {
+			permittedChains = append(permittedChains, chain)
+		}
+	}
+
+	if len(permittedChains) == 0 {
+		return nil, errors.New("tls: no FIPS compatible certificate chains found")
+	}
+
+	return permittedChains, nil
+}
+
+func fipsAllowChain(chain []*x509.Certificate) bool {
+	if len(chain) == 0 {
+		return false
+	}
+
+	for _, cert := range chain {
+		if !isCertificateAllowedFIPS(cert) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // anyValidVerifiedChain reports if at least one of the chains in verifiedChains

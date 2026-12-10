@@ -12,6 +12,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/fips140"
 	"crypto/hpke"
 	"crypto/rsa"
 	"crypto/subtle"
@@ -143,7 +144,9 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, map[CurveID]*keySharePrivateK
 			hello.cipherSuites = nil
 		}
 
-		if hasAESGCMHardwareSupport {
+		if fips140.Enabled() {
+			hello.cipherSuites = append(hello.cipherSuites, allowedCipherSuitesTLS13FIPS...)
+		} else if hasAESGCMHardwareSupport {
 			hello.cipherSuites = append(hello.cipherSuites, defaultCipherSuitesTLS13...)
 		} else {
 			hello.cipherSuites = append(hello.cipherSuites, defaultCipherSuitesTLS13NoAES...)
@@ -480,6 +483,13 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
 			return nil, nil, nil, nil
 		}
 
+		// FIPS 140-3 requires the use of Extended Master Secret.
+		if !session.extMasterSecret && fips140.Enabled() {
+			if godebug.Value("fips140ems") != "0" {
+				return nil, nil, nil, nil
+			}
+		}
+
 		hello.sessionTicket = session.ticket
 		return
 	}
@@ -670,6 +680,13 @@ func (hs *clientHandshakeState) pickCipherSuite() error {
 		return errors.New("tls: server chose an unconfigured cipher suite")
 	}
 
+	if hs.c.config.CipherSuites == nil && !fips140.Enabled() && rsaKexCiphers[hs.suite.id] {
+		godebug.Value("tlsrsakex") // ensure godebug is initialized
+	}
+	if hs.c.config.CipherSuites == nil && !fips140.Enabled() && tdesCiphers[hs.suite.id] {
+		godebug.Value("tls3des") // ensure godebug is initialized
+	}
+
 	hs.c.cipherSuite = hs.suite.id
 	return nil
 }
@@ -804,6 +821,12 @@ func (hs *clientHandshakeState) doFullHandshake() error {
 		hs.masterSecret = extMasterFromPreMasterSecret(c.vers, hs.suite, preMasterSecret,
 			hs.finishedHash.Sum())
 	} else {
+		if fips140.Enabled() {
+			if godebug.Value("fips140ems") != "0" {
+				c.sendAlert(alertHandshakeFailure)
+				return errors.New("tls: FIPS 140-3 requires the use of Extended Master Secret")
+			}
+		}
 		hs.masterSecret = masterFromPreMasterSecret(c.vers, hs.suite, preMasterSecret,
 			hs.hello.random, hs.serverHello.random)
 	}
