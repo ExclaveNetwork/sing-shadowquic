@@ -146,8 +146,6 @@ type sentPacketHandler struct {
 
 	perspective protocol.Perspective
 
-	// shortPacketNumbers allows single-byte packet numbers, as Chrome uses.
-	shortPacketNumbers bool
 	// maxDatagramSize converts the congestion window into a packet count, which
 	// is what the packet number length depends on when shortPacketNumbers is set.
 	maxDatagramSize protocol.ByteCount
@@ -175,14 +173,12 @@ func NewSentPacketHandler(
 	enableECN bool,
 	ignorePacketsBelow func(protocol.PacketNumber),
 	pers protocol.Perspective,
-	shortPacketNumbers bool,
 	qlogger qlogwriter.Recorder,
 	logger utils.Logger,
 ) SentPacketHandler {
 	congestion := congestion.NewRenoSender(rttStats, initialMaxDatagramSize, qlogger)
 
 	h := &sentPacketHandler{
-		shortPacketNumbers:             shortPacketNumbers,
 		maxDatagramSize:                initialMaxDatagramSize,
 		largestMaxDatagramSize:         initialMaxDatagramSize,
 		largestSentPacketNumber:        protocol.InvalidPacketNumber,
@@ -1260,13 +1256,6 @@ func (h *sentPacketHandler) PeekPacketNumber(space protocol.PacketNumberSpace) (
 	pnSpace := h.getPacketNumberSpace(space)
 	pn := h.pns.Peek(space == protocol.PacketNumberSpaceAppData)
 	// See section 17.1 of RFC 9000.
-	if h.shortPacketNumbers {
-		var cwndPackets protocol.PacketNumber
-		if size := h.packetNumberSizingUnit(); size > 0 {
-			cwndPackets = protocol.PacketNumber(h.congestionWindow(h.getInjectedCongestionControl()) / size)
-		}
-		return pn, protocol.PacketNumberLengthForHeaderChrome(pn, pnSpace.largestAcked, cwndPackets)
-	}
 	return pn, protocol.PacketNumberLengthForHeader(pn, pnSpace.largestAcked)
 }
 

@@ -13,9 +13,9 @@ type cryptoStreamManager struct {
 	oneRTTStream    *cryptoStream
 }
 
-func newCryptoStreamManager(perspective protocol.Perspective, chromeParrot bool) *cryptoStreamManager {
+func newCryptoStreamManager(perspective protocol.Perspective) *cryptoStreamManager {
 	return &cryptoStreamManager{
-		initialStream:   newInitialCryptoStream(perspective == protocol.PerspectiveClient, chromeParrot),
+		initialStream:   newInitialCryptoStream(perspective == protocol.PerspectiveClient),
 		handshakeStream: newCryptoStream(),
 		oneRTTStream:    newCryptoStream(),
 	}

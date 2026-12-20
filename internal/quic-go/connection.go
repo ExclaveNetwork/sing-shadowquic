@@ -344,7 +344,6 @@ var newClientConnection = func(
 		s.conn.capabilities().ECN,
 		s.receivedPacketHandler.IgnorePacketsBelow,
 		s.perspective,
-		false,
 		s.qlogger,
 		s.logger,
 	)
@@ -385,7 +384,6 @@ var newClientConnection = func(
 		params,
 		tlsConf,
 		enable0RTT,
-		false,
 		s.rttStats,
 		s.qlogger,
 		logger,
@@ -400,7 +398,7 @@ var newClientConnection = func(
 	}
 	s.cryptoStreamHandler = cs
 	s.unpacker = newPacketUnpacker(cs, s.srcConnIDLen)
-	s.packer = newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, false, s.qlogger)
+	s.packer = newPacketPacker(srcConnID, s.connIDManager.Get, s.cryptoStreamManager, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective, s.qlogger)
 	if token != nil {
 		s.packer.SetToken(token.data)
 	}
@@ -410,7 +408,7 @@ var newClientConnection = func(
 // r is the pathReceiver for the Transport that the connection was dialed or accepted on.
 func (c *Conn) preSetup(r *pathReceiver) {
 	c.largestRcvdAppData = protocol.InvalidPacketNumber
-	c.cryptoStreamManager = newCryptoStreamManager(c.perspective, false)
+	c.cryptoStreamManager = newCryptoStreamManager(c.perspective)
 	c.sendQueue = newSendQueue(c.conn)
 	c.retransmissionQueue = newRetransmissionQueue()
 	c.frameParser = *wire.NewFrameParser(

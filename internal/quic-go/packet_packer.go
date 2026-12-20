@@ -148,10 +148,6 @@ type packetPacker struct {
 	qlogger                qlogwriter.Recorder
 
 	peekTimes int
-
-	// chaosProtection applies Chrome's chaos protection to Initial packets.
-	// See appendChaosProtectedPayload.
-	chaosProtection bool
 }
 
 const DatagramFrameMaxPeekTimes = 10
@@ -169,14 +165,12 @@ func newPacketPacker(
 	acks ackFrameSource,
 	datagramQueue *datagramQueue,
 	perspective protocol.Perspective,
-	chaosProtection bool,
 	qlogger qlogwriter.Recorder,
 ) *packetPacker {
 	var b [16]byte
 	_, _ = crand.Read(b[:])
 
 	return &packetPacker{
-		chaosProtection:     chaosProtection,
 		cryptoSetup:         cryptoSetup,
 		getDestConnID:       getDestConnID,
 		srcConnID:           srcConnID,
@@ -190,22 +184,6 @@ func newPacketPacker(
 		pnManager:           packetNumberManager,
 		qlogger:             qlogger,
 	}
-}
-
-// noCoalescing reports whether the packet being packed has to go out in a
-// datagram of its own. The imitated client never coalesces: every datagram it
-// sends carries exactly one encryption level, so its Initial ACK travels alone,
-// padded, and the Handshake flight follows in the next datagram.
-func (p *packetPacker) noCoalescing() bool {
-	return p.chaosProtection && p.perspective == protocol.PerspectiveClient
-}
-
-// splitAckFromCrypto reports whether an ACK should be sent without the CRYPTO
-// data that would otherwise ride along in the same packet. See the call site.
-func (p *packetPacker) splitAckFromCrypto(encLevel protocol.EncryptionLevel) bool {
-	return p.chaosProtection &&
-		encLevel == protocol.EncryptionHandshake &&
-		p.perspective == protocol.PerspectiveClient
 }
 
 // PackConnectionClose packs a packet that closes the connection with a transport error.
@@ -408,9 +386,6 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 	// Add a Handshake packet.
 	var handshakeSealer sealer
 	appendHandshake := (onlyAck && size == 0) || (!onlyAck && size < maxSize-protocol.MinCoalescedPacketSize)
-	if p.noCoalescing() && size > 0 {
-		appendHandshake = false
-	}
 	if appendHandshake {
 		var err error
 		handshakeSealer, err = p.cryptoSetup.GetHandshakeSealer()
@@ -447,9 +422,6 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 	var connID protocol.ConnectionID
 	var kp protocol.KeyPhaseBit
 	appendAppData := (onlyAck && size == 0) || (!onlyAck && size < maxSize-protocol.MinCoalescedPacketSize)
-	if p.noCoalescing() && size > 0 {
-		appendAppData = false
-	}
 	if appendAppData {
 		var err error
 		oneRTTSealer, err = p.cryptoSetup.Get1RTTSealer()
@@ -612,13 +584,6 @@ func (p *packetPacker) maybeGetCryptoPacket(
 		pl.length = ack.Length(v)
 		maxPacketSize -= pl.length
 	}
-	// The server's Handshake flight is acknowledged in a datagram of its own, with
-	// the Finished following in the next one; quic-go packs both into a single
-	// packet. Returning the ACK alone leaves the CRYPTO for the next datagram,
-	// which the send loop packs immediately afterwards.
-	if !hasRetransmission && p.splitAckFromCrypto(encLevel) && pl.ack != nil && hasCryptoData {
-		return hdr, pl
-	}
 	if hasRetransmission {
 		for {
 			frame := p.retransmissionQueue.GetFrame(encLevel, maxPacketSize, v)
@@ -635,27 +600,6 @@ func (p *packetPacker) maybeGetCryptoPacket(
 		}
 		return hdr, pl
 	} else {
-		// A ClientHello too large for one Initial is not simply cut in two: the
-		// first packet carries its head and its tail, and the middle follows in
-		// later packets. See chromeCryptoSplit.
-		if initialStream := p.cryptoStreamManager.initialStream; p.chaosProtection && encLevel == protocol.EncryptionInitial &&
-			initialStream != nil && initialStream.WriteOffset() == 0 {
-			first, last := chromeCryptoSplit(initialStream.PendingLen(), initialStream.WriteOffset(), maxPacketSize, p.rand.IntN)
-			if first > 0 && last > 0 {
-				// Take the tail before the head, or the head pop consumes it.
-				tail := initialStream.PopCryptoFrameTail(last)
-				head := initialStream.PopCryptoFrame(first + cryptoFrameHeaderLen(initialStream.WriteOffset(), first))
-				for _, cf := range []*wire.CryptoFrame{head, tail} {
-					if cf == nil {
-						continue
-					}
-					pl.frames = append(pl.frames, ackhandler.Frame{Frame: cf, Handler: handler})
-					pl.length += cf.Length(v)
-					maxPacketSize -= cf.Length(v)
-				}
-				return hdr, pl
-			}
-		}
 		for p.cryptoStreamManager.HasData(encLevel) {
 			cf := p.cryptoStreamManager.PopCryptoFrame(encLevel, maxPacketSize)
 			if cf == nil {
@@ -1045,11 +989,7 @@ func (p *packetPacker) appendLongHeaderPacket(buffer *udp.PacketBuffer, header *
 	}
 	payloadOffset := protocol.ByteCount(len(raw))
 
-	if p.chaosProtection && header.Type == protocol.PacketTypeInitial && worthChaosProtecting(pl, paddingLen) {
-		raw, err = p.appendChaosProtectedPayload(raw, pl, paddingLen, v)
-	} else {
-		raw, err = p.appendPacketPayload(raw, pl, paddingLen, v)
-	}
+	raw, err = p.appendPacketPayload(raw, pl, paddingLen, v)
 	if err != nil {
 		return nil, err
 	}

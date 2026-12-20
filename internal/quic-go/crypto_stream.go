@@ -121,24 +121,6 @@ func (s *baseCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount) *wire.Crypt
 	return f
 }
 
-// PopCryptoFrameTail takes dataLen bytes from the end of what is queued rather
-// than the start, so a packet can carry the last part of the ClientHello while
-// the middle is still pending. Later calls to PopCryptoFrame continue from the
-// front, and skip over the tail once they reach it.
-func (s *baseCryptoStream) PopCryptoFrameTail(dataLen protocol.ByteCount) *wire.CryptoFrame {
-	if s.sentLen > 0 || dataLen <= 0 || dataLen >= protocol.ByteCount(len(s.writeBuf)) {
-		return nil
-	}
-	n := protocol.ByteCount(len(s.writeBuf)) - dataLen
-	f := &wire.CryptoFrame{
-		Offset: s.writeOffset + n,
-		Data:   s.writeBuf[n:],
-	}
-	s.frontLen = n
-	s.sentLen = dataLen
-	return f
-}
-
 type cryptoStream struct {
 	baseCryptoStream
 }
@@ -156,13 +138,9 @@ type initialCryptoStream struct {
 	cuts     [2]clientHelloCut
 }
 
-// chromeParrot disables quic-go's own ClientHello scrambling. That scheme cuts at
-// semantically chosen offsets, which is recognizably quic-go; the packet packer
-// applies chaos protection instead, and running both would produce a hybrid
-// matching neither.
-func newInitialCryptoStream(isClient, chromeParrot bool) *initialCryptoStream {
+func newInitialCryptoStream(isClient bool) *initialCryptoStream {
 	var scramble bool
-	if isClient && !chromeParrot {
+	if isClient {
 		disabled, err := strconv.ParseBool(os.Getenv(disableClientHelloScramblingEnv))
 		scramble = err != nil || !disabled
 	}
