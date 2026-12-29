@@ -9,6 +9,8 @@ package tls
 import (
 	"runtime"
 	"slices"
+	"strings"
+	"sync"
 	_ "unsafe" // for linkname
 
 	"github.com/exclavenetwork/sing-shadowquic/internal/tls/godebug"
@@ -43,14 +45,37 @@ func curvePreferenceOrder(jlsDisableDemote256ECC bool) []CurveID {
 	}, classical)
 }
 
-func shouldDisableTLSDemote256ECC() bool {
-	switch runtime.Version() {
-	case "go1.27rc1", "go1.27rc2", "go1.27rc3", "go1.27.0", "go1.27.1", "go1.27.2", "go1.27.3", "go1.27.4":
+var shouldDisableTLSDemote256ECC = sync.OnceValue(func() bool {
+	version := runtime.Version()
+	if strings.HasPrefix(version, "go1.27-devel") {
 		return true
-	default:
-		return godebug.Value("tlsdemote256ecc") == "0"
 	}
-}
+	if strings.HasPrefix(runtime.Version(), "go1.27rc") {
+		if index := strings.IndexFunc(version[8:], func(r rune) bool {
+			return r < '0' || r > '9'
+		}); index >= 0 {
+			version = version[:8+index]
+		}
+		switch version {
+		case "go1.27rc1", "go1.27rc2", "go1.27rc3":
+			return true
+		default:
+		}
+	}
+	if strings.HasPrefix(runtime.Version(), "go1.27.") {
+		if index := strings.IndexFunc(version[7:], func(r rune) bool {
+			return r < '0' || r > '9'
+		}); index >= 0 {
+			version = version[:7+index]
+		}
+		switch version {
+		case "go1.27.0", "go1.27.1", "go1.27.2", "go1.27.3", "go1.27.4":
+			return true
+		default:
+		}
+	}
+	return godebug.Value("tlsdemote256ecc") == "0"
+})
 
 // defaultSupportedSignatureAlgorithms returns the signature and hash algorithms that
 // the code advertises and supports in a TLS 1.2+ ClientHello and in a TLS 1.2+
