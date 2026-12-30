@@ -122,7 +122,11 @@ func (c *clientPacketConn) writeControl(id uint16, destination metadata.Socksadd
 func (c *clientPacketConn) ReadPacket(buffer *buf.Buffer) (metadata.Socksaddr, error) {
 	select {
 	case packet := <-c.inputPackets:
-		_, err := buffer.ReadOnceFrom(packet.data)
+		if packet.data.Len() > buffer.FreeLen() {
+			packet.data.Release()
+			return metadata.Socksaddr{}, io.ErrShortBuffer
+		}
+		_, err := buffer.Write(packet.data.Bytes())
 		packet.data.Release()
 		if err != nil {
 			return metadata.Socksaddr{}, err
