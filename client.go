@@ -440,6 +440,11 @@ type clientConn struct {
 var (
 	_ net.Conn            = (*clientConn)(nil)
 	_ network.EarlyWriter = (*clientConn)(nil)
+	// _ network.CloseNotifier = (*clientConn)(nil)
+	_ interface {
+		NotifyClose(callback func())
+	} = (*clientConn)(nil)
+	_ network.WriteCloser = (*clientConn)(nil)
 )
 
 func (c *clientConn) NeedHandshakeForWrite() bool {
@@ -471,6 +476,16 @@ func (c *clientConn) Write(b []byte) (int, error) {
 
 func (c *clientConn) NotifyClose(callback func()) {
 	context.AfterFunc(c.Stream.Context(), callback)
+}
+
+func (c *clientConn) CloseWrite() error {
+	if !c.headerWritten {
+		_, err := c.Write(nil)
+		if err != nil {
+			return err
+		}
+	}
+	return wrapQUICError(c.Stream.Close())
 }
 
 func (c *clientConn) Close() error {
